@@ -42,6 +42,7 @@ adapter_mihomo_read_value() {
       value = substr($0, index($0, ":") + 1)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
       gsub(/^"|"$/, "", value)
+      gsub(/^'\''|'\''$/, "", value)
       print value
       exit
     }
@@ -64,12 +65,9 @@ adapter_mihomo_reload() {
 
   url="/configs?force=true"
 
-  local payload_json
-  payload_json="{\"path\":\"$(json_escape "${rendered_config}")\",\"payload\":\"\"}"
-
-  if adapter_mihomo_api_request "${rendered_config}" PUT "${url}" \
+  if BOX_MIHOMO_API_MAX_TIME="${BOX_MIHOMO_RELOAD_MAX_TIME:-15}" adapter_mihomo_api_request "${rendered_config}" PUT "${url}" \
     -H 'Content-Type: application/json' \
-    -d "${payload_json}" >/dev/null; then
+    -d '{"path":"","payload":""}' >/dev/null; then
     log "INFO" "service" "MIHOMO_RELOADED" "mihomo API reload succeeded controller=${controller}"
     return 0
   fi
@@ -122,7 +120,7 @@ adapter_mihomo_api_request() {
   [[ -n "${curl_bin}" ]] || return 1
 
   url="http://${controller}${path}"
-  curl_args=("${curl_bin}" -fsS --connect-timeout 1 --max-time 3 -X "${method}" "${url}")
+  curl_args=("${curl_bin}" -fsS --connect-timeout 1 --max-time "${BOX_MIHOMO_API_MAX_TIME:-3}" -X "${method}" "${url}")
   if [[ -n "${secret}" ]]; then
     curl_args+=(-H "Authorization: Bearer ${secret}")
   fi
