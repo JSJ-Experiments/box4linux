@@ -805,7 +805,7 @@ box_best_org_dns_candidate_iface() {
     [[ -n "${iface}" ]] || continue
     score="$(box_org_dns_probe_score_for_iface "${iface}")"
     if [[ "${score}" -gt "${best_score}" ]] || \
-       ([[ "${score}" -eq "${best_score}" ]] && [[ -n "${default_iface}" && "${iface}" == "${default_iface}" ]] && [[ "${best_iface}" != "${default_iface}" ]]); then
+       { [[ "${score}" -eq "${best_score}" ]] && [[ -n "${default_iface}" && "${iface}" == "${default_iface}" ]] && [[ "${best_iface}" != "${default_iface}" ]]; }; then
       best_score="${score}"
       best_iface="${iface}"
     fi
