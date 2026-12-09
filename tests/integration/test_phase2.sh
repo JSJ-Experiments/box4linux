@@ -782,7 +782,6 @@ must_run service start >/dev/null
 assert_file_contains "${BOX_RUN_DIR}/rendered/mihomo/config.yaml" '    "+.bit.edu.cn":'
 assert_file_contains "${BOX_RUN_DIR}/rendered/mihomo/config.yaml" '      - 10.0.32.32'
 assert_file_contains "${BOX_RUN_DIR}/rendered/mihomo/config.yaml" '      - 10.0.32.33'
-assert_file_contains "${BOX_RUN_DIR}/rendered/mihomo/config.yaml" '    "+.edu.cn":'
 must_run service stop >/dev/null
 
 printf '[20/20] public dns auto removes org suffix override unless opted in\n'

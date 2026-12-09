@@ -113,6 +113,7 @@ export BOX_DNS_PORT="1053"
 export BOX_REDIR_PORT="9797"
 export BOX_TPROXY_PORT="9898"
 export BOX_UNSAFE_SKIP_ROOT_CHECK="1"
+export BOX_SYSTEMCTL_CMD=""
 
 # shellcheck disable=SC1091
 source "${ROOT_DIR}/lib/common.sh"
@@ -131,7 +132,7 @@ source "${ROOT_DIR}/lib/firewall/firewall.sh"
 # shellcheck disable=SC1091
 source "${ROOT_DIR}/lib/supervisor/supervisor.sh"
 
-printf '[1/8] multiline org dns arrays parse from box.toml\n'
+printf '[1/13] multiline org dns arrays parse from box.toml\n'
 export BOX_CONFIG_FILE="${CONFIG_FILE}"
 load_config >/dev/null
 [[ "${BOX_CAMPUS_DNS_MODE}" == "auto" ]]
@@ -143,7 +144,7 @@ load_config >/dev/null
 [[ "${BOX_CAMPUS_DNS_PUBLIC_SERVERS[1]}" == "https://cloudflare-dns.com/dns-query" ]]
 [[ "${BOX_CAMPUS_DNS_PUBLIC_SERVERS[2]}" == "https://dns.google/dns-query" ]]
 
-printf '[2/8] org auto mode uses live org resolvers for org suffixes\n'
+printf '[2/13] org auto mode uses live org resolvers for org suffixes\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 export MOCK_DIG_PRIVATE_HOSTS="lexue.bit.edu.cn xk.bit.edu.cn"
 unset MOCK_DIG_RESPONSES_FILE
@@ -153,18 +154,24 @@ assert_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.32'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.33'
 assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
-assert_contains "${RENDERED_FILE}" '      - 10.0.32.32'
-assert_contains "${RENDERED_FILE}" '      - 10.0.32.33'
+assert_contains "${RENDERED_FILE}" '    "rule-set:cn_domain":'
 
-printf '[3/8] public auto mode removes org suffix policies\n'
+printf '[3/13] public auto mode removes org suffix policies while preserving valid broader policies\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 export MOCK_DIG_PRIVATE_HOSTS=""
 mutator_mihomo_render_overlay "${PROFILE_FILE}" "${RENDERED_FILE}"
 assert_not_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
-assert_not_contains "${RENDERED_FILE}" '    "+.edu.cn":'
+assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
 assert_contains "${RENDERED_FILE}" '    "rule-set:cn_domain":'
+assert_contains "${RENDERED_FILE}" '      - https://dns.alidns.com/dns-query'
 
-printf '[4/8] partial auto probe match stays public\n'
+printf '[4/13] auto-mode dns bypass keeps detection probes out of hijack\n'
+BYPASS_SERVERS_FILE="${TMP_DIR}/org-dns-bypass-servers.txt"
+firewall_org_dns_bypass_servers >"${BYPASS_SERVERS_FILE}"
+assert_contains "${BYPASS_SERVERS_FILE}" '10.0.32.32'
+assert_contains "${BYPASS_SERVERS_FILE}" '10.0.32.33'
+
+printf '[5/13] partial auto probe match stays public\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 RESPONSES_FILE="${TMP_DIR}/dig-responses.txt"
 cat >"${RESPONSES_FILE}" <<'EOF'
@@ -174,19 +181,19 @@ EOF
 export MOCK_DIG_RESPONSES_FILE="${RESPONSES_FILE}"
 mutator_mihomo_render_overlay "${PROFILE_FILE}" "${RENDERED_FILE}"
 assert_not_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
-assert_not_contains "${RENDERED_FILE}" '    "+.edu.cn":'
+assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
 
-printf '[5/8] best_match keeps configured org suffix opt-in\n'
+printf '[6/13] best_match keeps configured org suffix opt-in\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 export BOX_CAMPUS_DNS_SUFFIX_POLICY="best_match"
 mutator_mihomo_render_overlay "${PROFILE_FILE}" "${RENDERED_FILE}"
 assert_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.32'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.33'
-assert_not_contains "${RENDERED_FILE}" '    "+.edu.cn":'
+assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
 export BOX_CAMPUS_DNS_SUFFIX_POLICY="org_only"
 
-printf '[6/9] org detection ignores non-org default route when wifi carries campus dns\n'
+printf '[7/13] org detection ignores non-org default route when wifi carries campus dns\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 MULTI_DNS_FILE="${TMP_DIR}/resolvectl-dns-map.txt"
 cat >"${MULTI_DNS_FILE}" <<'EOF'
@@ -214,8 +221,9 @@ assert_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.32'
 assert_contains "${RENDERED_FILE}" '      - 10.0.32.33'
 assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
+assert_contains "${RENDERED_FILE}" '    "rule-set:cn_domain":'
 
-printf '[7/9] org detection prefers default route when multiple links qualify\n'
+printf '[8/13] org detection prefers default route when multiple links qualify\n'
 cp "${PROFILE_FILE}" "${RENDERED_FILE}"
 cat >"${RESPONSES_FILE}" <<'EOF'
 10.0.0.10 lexue.bit.edu.cn 10.0.9.95
@@ -234,8 +242,9 @@ assert_contains "${RENDERED_FILE}" '    "+.bit.edu.cn":'
 assert_contains "${RENDERED_FILE}" '      - 10.0.0.10'
 assert_contains "${RENDERED_FILE}" '      - 10.0.0.9'
 assert_contains "${RENDERED_FILE}" '    "+.edu.cn":'
+assert_contains "${RENDERED_FILE}" '    "rule-set:cn_domain":'
 
-printf '[8/9] status surfaces org dns detection fields\n'
+printf '[9/13] status surfaces org dns detection fields\n'
 unset MOCK_RESOLVECTL_DNS_MAP_FILE
 export MOCK_IP_DEFAULT_ROUTE_LINE="default via 10.0.32.1 dev wlan0 proto dhcp src 10.0.32.100 metric 100"
 export MOCK_RESOLVECTL_DEFAULT_IFACE="wlan0"
@@ -261,7 +270,7 @@ assert_contains "${FIREWALL_STATUS_JSON}" '"org_dns_mode_active":"public"'
 assert_contains "${FIREWALL_STATUS_JSON}" '"org_dns_iface":"wlan0"'
 unset MOCK_DIG_RESPONSES_FILE
 
-printf '[9/9] service network signature change triggers reload and renew\n'
+printf '[10/13] service network signature change triggers non-disruptive service reload\n'
 COMMAND_LOG="${TMP_DIR}/boxctl.commands"
 MOCK_BOXCTL="${TMP_DIR}/mock-boxctl.sh"
 
@@ -275,9 +284,57 @@ chmod +x "${MOCK_BOXCTL}"
 export BOXCTL_SELF_PATH="${MOCK_BOXCTL}"
 service_handle_network_signature_change \
   "org|wlan0|10.0.32.32,10.0.32.33" \
-  "public" \
+  "public|default=wlan0|links=wlan0:192.168.1.1|ext=ok" \
   "2026-04-05T06:00:00Z"
 wait_for_contains "${COMMAND_LOG}" "service reload"
-wait_for_contains "${COMMAND_LOG}" "firewall renew"
+assert_not_contains "${COMMAND_LOG}" "service restart"
+
+printf '[11/13] unquoted profile keys (+bit.edu.cn and private +.edu.cn) are updated/sanitized\n'
+UNQUOTED_PROFILE="${TMP_DIR}/unquoted-profile.yml"
+cat >"${UNQUOTED_PROFILE}" <<'EOF'
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  proxy-server-nameserver:
+    - https://dns.alidns.com/dns-query
+  nameserver-policy:
+    +.bit.edu.cn:
+      - 10.0.0.10
+      - dhcp://system
+      - system
+    +.edu.cn:
+      - 10.0.0.10
+      - dhcp://system
+      - system
+    rule-set:cn_domain:
+      - https://dns.alidns.com/dns-query
+  nameserver:
+    - https://dns.alidns.com/dns-query#DNS
+EOF
+export MOCK_DIG_PRIVATE_HOSTS=""
+mutator_mihomo_render_overlay "${UNQUOTED_PROFILE}" "${RENDERED_FILE}"
+assert_not_contains "${RENDERED_FILE}" '    +.bit.edu.cn:'
+assert_not_contains "${RENDERED_FILE}" '      - 10.0.0.10'
+assert_contains "${RENDERED_FILE}" 'routing-mark: 255'
+
+printf '[12/13] external-dns-blocked falls back to working link dns for nameserver and proxy-server-nameserver\n'
+export BOX_EXTERNAL_DNS_FORCE_STATE="blocked"
+export MOCK_IP_DEFAULT_ROUTE_LINE="default via 192.168.50.1 dev wlan0 metric 600"
+export MOCK_RESOLVECTL_DEFAULT_IFACE="wlan0"
+export MOCK_RESOLVECTL_DEFAULT_DNS="192.168.50.1"
+mutator_mihomo_render_overlay "${UNQUOTED_PROFILE}" "${RENDERED_FILE}"
+assert_contains "${RENDERED_FILE}" '    - 192.168.50.1'
+assert_not_contains "${RENDERED_FILE}" '    - 8.8.8.8'
+assert_contains "${RENDERED_FILE}" '      - 192.168.50.1'
+unset BOX_EXTERNAL_DNS_FORCE_STATE
+
+printf '[13/13] service_network_signature detects public-to-public link DNS switch and multi-iface changes\n'
+export MOCK_IP_DEFAULT_ROUTE_LINE="default via 192.168.50.1 dev wlan0 metric 600"
+export MOCK_RESOLVECTL_DEFAULT_IFACE="wlan0"
+export MOCK_RESOLVECTL_DEFAULT_DNS="192.168.50.1"
+sig_a="$(service_network_signature)"
+export MOCK_RESOLVECTL_DEFAULT_DNS="172.20.10.1"
+sig_b="$(service_network_signature)"
+[[ "${sig_a}" != "${sig_b}" ]]
 
 printf 'PASS: campus dns integration checks completed\n'

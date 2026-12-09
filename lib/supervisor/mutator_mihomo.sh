@@ -194,6 +194,81 @@ yaml_mihomo_ensure_dns_fake_ip_filter_item() {
   mv "${tmp_file}" "${file}"
 }
 
+yaml_mihomo_set_dns_server_list() {
+  local file="${1:?missing file}"
+  local key="${2:?missing key}"
+  shift 2 || true
+  local tmp_file
+  tmp_file="$(mktemp)"
+
+  awk -v key="${key}" -v servers="$*" '
+    function print_block() {
+      local_count = split(servers, entries, " ")
+      print "  " key ":"
+      for (i = 1; i <= local_count; i++) {
+        if (entries[i] != "") {
+          print "    - " entries[i]
+        }
+      }
+    }
+
+    BEGIN {
+      saw_dns = 0
+      in_dns = 0
+      replaced = 0
+      skipping = 0
+    }
+
+    {
+      line = $0
+
+      if (line ~ /^dns:[[:space:]]*$/) {
+        saw_dns = 1
+        in_dns = 1
+        print line
+        next
+      }
+
+      if (in_dns && line ~ /^[^[:space:]#][^:]*:[[:space:]]*$/) {
+        if (!replaced) {
+          print_block()
+          replaced = 1
+        }
+        in_dns = 0
+      }
+
+      if (in_dns && line == ("  " key ":")) {
+        if (!replaced) {
+          print_block()
+          replaced = 1
+        }
+        skipping = 1
+        next
+      }
+
+      if (in_dns && skipping) {
+        if (line ~ /^    - /) {
+          next
+        }
+        skipping = 0
+      }
+
+      print line
+    }
+
+    END {
+      if (in_dns && !replaced) {
+        print_block()
+      } else if (!saw_dns) {
+        print "dns:"
+        print_block()
+      }
+    }
+  ' "${file}" >"${tmp_file}"
+
+  mv "${tmp_file}" "${file}"
+}
+
 yaml_mihomo_set_dns_policy_servers() {
   local file="${1:?missing file}"
   local key="${2:?missing key}"
@@ -213,7 +288,22 @@ yaml_mihomo_set_dns_policy_servers() {
       }
     }
 
+    function extract_policy_key(line, k) {
+      if (line !~ /^    [^[:space:]#].*:[[:space:]]*$/) {
+        return ""
+      }
+      k = line
+      sub(/^    /, "", k)
+      sub(/:[[:space:]]*$/, "", k)
+      if ((k ~ /^".*"$/) || (k ~ /^'\''.*'\''$/)) {
+        k = substr(k, 2, length(k) - 2)
+      }
+      return k
+    }
+
     BEGIN {
+      saw_dns = 0
+      in_dns = 0
       in_policy = 0
       replaced = 0
       skipping = 0
@@ -222,6 +312,23 @@ yaml_mihomo_set_dns_policy_servers() {
 
     {
       line = $0
+
+      if (line ~ /^dns:[[:space:]]*$/) {
+        saw_dns = 1
+        in_dns = 1
+        print line
+        next
+      }
+
+      if (in_dns && line ~ /^[^[:space:]#][^:]*:[[:space:]]*$/) {
+        if (!saw_policy && !replaced) {
+          print "  nameserver-policy:"
+          print_block()
+          saw_policy = 1
+          replaced = 1
+        }
+        in_dns = 0
+      }
 
       if (line ~ /^  nameserver-policy:[[:space:]]*$/) {
         saw_policy = 1
@@ -238,7 +345,16 @@ yaml_mihomo_set_dns_policy_servers() {
         in_policy = 0
       }
 
-      if (in_policy && line == ("    \"" key "\":")) {
+      if (in_policy && skipping) {
+        if (line ~ /^      - /) {
+          next
+        }
+        skipping = 0
+      }
+
+      current_key = in_policy ? extract_policy_key(line) : ""
+
+      if (in_policy && current_key == key) {
         if (!replaced) {
           print_block()
           replaced = 1
@@ -247,16 +363,9 @@ yaml_mihomo_set_dns_policy_servers() {
         next
       }
 
-      if (in_policy && !replaced && anchor_key != "" && line == ("    \"" anchor_key "\":")) {
+      if (in_policy && !replaced && anchor_key != "" && current_key == anchor_key) {
         print_block()
         replaced = 1
-      }
-
-      if (in_policy && skipping) {
-        if (line ~ /^      - /) {
-          next
-        }
-        skipping = 0
       }
 
       print line
@@ -266,7 +375,9 @@ yaml_mihomo_set_dns_policy_servers() {
       if (in_policy && !replaced) {
         print_block()
       } else if (!saw_policy) {
-        print "dns:"
+        if (!saw_dns) {
+          print "dns:"
+        }
         print "  nameserver-policy:"
         print_block()
       }
@@ -283,6 +394,19 @@ yaml_mihomo_delete_dns_policy_key() {
   tmp_file="$(mktemp)"
 
   awk -v key="${key}" '
+    function extract_policy_key(line, k) {
+      if (line !~ /^    [^[:space:]#].*:[[:space:]]*$/) {
+        return ""
+      }
+      k = line
+      sub(/^    /, "", k)
+      sub(/:[[:space:]]*$/, "", k)
+      if ((k ~ /^".*"$/) || (k ~ /^'\''.*'\''$/)) {
+        k = substr(k, 2, length(k) - 2)
+      }
+      return k
+    }
+
     BEGIN {
       in_policy = 0
       skipping = 0
@@ -301,11 +425,6 @@ yaml_mihomo_delete_dns_policy_key() {
         in_policy = 0
       }
 
-      if (in_policy && line == ("    \"" key "\":")) {
-        skipping = 1
-        next
-      }
-
       if (in_policy && skipping) {
         if (line ~ /^      - /) {
           next
@@ -313,11 +432,102 @@ yaml_mihomo_delete_dns_policy_key() {
         skipping = 0
       }
 
+      if (in_policy && extract_policy_key(line) == key) {
+        skipping = 1
+        next
+      }
+
       print line
     }
   ' "${file}" >"${tmp_file}"
 
   mv "${tmp_file}" "${file}"
+}
+
+yaml_mihomo_get_dns_policy_servers() {
+  local file="${1:?missing file}"
+  local key="${2:?missing key}"
+  awk -v key="${key}" '
+    function extract_policy_key(line, k) {
+      if (line !~ /^    [^[:space:]#].*:[[:space:]]*$/) return ""
+      k = line
+      sub(/^    /, "", k)
+      sub(/:[[:space:]]*$/, "", k)
+      if ((k ~ /^".*"$/) || (k ~ /^'\''.*'\''$/)) {
+        k = substr(k, 2, length(k) - 2)
+      }
+      return k
+    }
+    BEGIN { in_policy = 0; in_key = 0 }
+    /^  nameserver-policy:[[:space:]]*$/ { in_policy = 1; next }
+    in_policy && /^  [^[:space:]][^:]*:[[:space:]]*$/ { in_policy = 0; in_key = 0 }
+    in_policy {
+      if ($0 ~ /^    [^[:space:]#].*:[[:space:]]*$/) {
+        in_key = (extract_policy_key($0) == key)
+        next
+      }
+      if (in_key && $0 ~ /^      -[[:space:]]*/) {
+        val = $0
+        sub(/^      -[[:space:]]*/, "", val)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        print val
+      }
+    }
+  ' "${file}"
+}
+
+yaml_mihomo_get_dns_server_list() {
+  local file="${1:?missing file}"
+  local key="${2:?missing key}"
+  awk -v key="${key}" '
+    BEGIN { in_dns = 0; in_key = 0 }
+    /^dns:[[:space:]]*$/ { in_dns = 1; next }
+    in_dns && /^[^[:space:]#][^:]*:[[:space:]]*$/ { in_dns = 0; in_key = 0 }
+    in_dns {
+      if ($0 == ("  " key ":")) { in_key = 1; next }
+      if ($0 ~ /^  [^[:space:]][^:]*:[[:space:]]*$/) { in_key = 0 }
+      if (in_key && $0 ~ /^    -[[:space:]]*/) {
+        val = $0
+        sub(/^    -[[:space:]]*/, "", val)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        print val
+      }
+    }
+  ' "${file}"
+}
+
+mihomo_append_unique_items() {
+  local -n _target_arr="${1}"
+  shift || true
+  local item existing found
+  for item in "$@"; do
+    [[ -n "${item}" ]] || continue
+    found=0
+    for existing in "${_target_arr[@]}"; do
+      if [[ "${existing}" == "${item}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" -eq 0 ]]; then
+      _target_arr+=("${item}")
+    fi
+  done
+}
+
+mihomo_nm_connectivity_hosts() {
+  local conf_file uri host
+  for conf_file in /etc/NetworkManager/conf.d/*.conf /usr/lib/NetworkManager/conf.d/*.conf; do
+    [[ -r "${conf_file}" ]] || continue
+    while IFS= read -r uri; do
+      [[ -n "${uri}" ]] || continue
+      host="${uri#http://}"
+      host="${host#https://}"
+      host="${host%%/*}"
+      host="${host%%:*}"
+      [[ -n "${host}" ]] && printf '%s\n' "${host}"
+    done < <(awk -F= '/^[[:space:]]*uri[[:space:]]*=/ { val=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", val); print val }' "${conf_file}" 2>/dev/null || true)
+  done
 }
 
 mihomo_active_default_iface() {
@@ -336,10 +546,35 @@ mihomo_detect_campus_dns_mode() {
   box_detect_org_dns_mode
 }
 
+mihomo_collect_org_dns_servers() {
+  local primary_iface="${1:-}"
+  local required_score score iface
+  local -a servers=() iface_servers=() candidate_ifaces=()
+
+  required_score="$(box_org_dns_probe_count)"
+  if [[ -n "${primary_iface}" ]]; then
+    mapfile -t iface_servers < <(box_org_dns_working_servers_for_iface "${primary_iface}" || true)
+    mihomo_append_unique_items servers "${iface_servers[@]}"
+  fi
+
+  mapfile -t candidate_ifaces < <(box_dns_link_ifaces || true)
+  for iface in "${candidate_ifaces[@]}"; do
+    [[ -n "${iface}" && "${iface}" != "${primary_iface}" ]] || continue
+    if [[ "${required_score}" -gt 0 ]]; then
+      score="$(box_org_dns_probe_score_for_iface "${iface}")"
+      [[ "${score}" -eq "${required_score}" ]] || continue
+    fi
+    mapfile -t iface_servers < <(box_org_dns_working_servers_for_iface "${iface}" || true)
+    mihomo_append_unique_items servers "${iface_servers[@]}"
+  done
+
+  printf '%s\n' "${servers[@]}"
+}
+
 mutator_mihomo_apply_campus_dns_policy() {
   local rendered_file="${1:?missing rendered file}"
-  local active_mode configured_mode suffix_policy iface
-  local -a suffix_dns_servers=() org_dns_servers=()
+  local active_mode configured_mode suffix_policy iface external_ok="1"
+  local -a suffix_dns_servers=() org_dns_servers=() working_link_dns=()
   active_mode="$(mihomo_detect_campus_dns_mode)"
   configured_mode="$(box_org_dns_mode_configured)"
   suffix_policy="$(normalize_org_dns_suffix_policy "${BOX_CAMPUS_DNS_SUFFIX_POLICY}")"
@@ -348,9 +583,14 @@ mutator_mihomo_apply_campus_dns_policy() {
     return 0
   fi
 
+  if ! box_external_dns_reachable; then
+    external_ok="0"
+  fi
+  mapfile -t working_link_dns < <(box_working_link_dns_servers || true)
+
   if [[ "${active_mode}" == "org" ]]; then
     iface="$(box_org_dns_status_iface || true)"
-    mapfile -t org_dns_servers < <(mihomo_active_link_dns_servers "${iface}" || true)
+    mapfile -t org_dns_servers < <(mihomo_collect_org_dns_servers "${iface}" || true)
   fi
 
   case "${suffix_policy}" in
@@ -363,7 +603,7 @@ mutator_mihomo_apply_campus_dns_policy() {
       elif [[ "${configured_mode}" != "public" ]]; then
         iface="$(box_best_org_dns_candidate_iface || true)"
         if [[ -n "${iface}" ]]; then
-          mapfile -t suffix_dns_servers < <(mihomo_active_link_dns_servers "${iface}" || true)
+          mapfile -t suffix_dns_servers < <(box_org_dns_working_servers_for_iface "${iface}" || true)
         fi
       fi
       ;;
@@ -382,16 +622,34 @@ mutator_mihomo_apply_campus_dns_policy() {
     done
   fi
 
-  if [[ "${active_mode}" == "org" && "${#org_dns_servers[@]}" -gt 0 ]]; then
-    yaml_mihomo_set_dns_policy_servers "${rendered_file}" "+.edu.cn" "" "${org_dns_servers[@]}"
-  else
-    yaml_mihomo_delete_dns_policy_key "${rendered_file}" "+.edu.cn"
+  # Sanitize broader +.edu.cn profile policy only if it hardcodes unreachable private
+  # RFC1918 resolvers while off-campus, or when external DoH is blocked.
+  if grep -Eq '^    ["'\'']?\+\.edu\.cn["'\'']?:[[:space:]]*$' "${rendered_file}"; then
+    if [[ "${external_ok}" == "0" && "${#working_link_dns[@]}" -gt 0 ]]; then
+      yaml_mihomo_set_dns_policy_servers "${rendered_file}" "+.edu.cn" "" "${working_link_dns[@]}"
+    elif [[ "${active_mode}" == "public" ]]; then
+      local -a edu_entries=()
+      local entry has_private_only=0 has_doh=0
+      mapfile -t edu_entries < <(yaml_mihomo_get_dns_policy_servers "${rendered_file}" "+.edu.cn" || true)
+      for entry in "${edu_entries[@]}"; do
+        if box_is_private_ipv4 "${entry}"; then
+          has_private_only=1
+        elif [[ "${entry}" == https://* || "${entry}" == tls://* ]]; then
+          has_doh=1
+        fi
+      done
+      if [[ "${has_private_only}" -eq 1 && "${has_doh}" -eq 0 && "${#BOX_CAMPUS_DNS_PUBLIC_SERVERS[@]}" -gt 0 ]]; then
+        yaml_mihomo_set_dns_policy_servers "${rendered_file}" "+.edu.cn" "" "${BOX_CAMPUS_DNS_PUBLIC_SERVERS[@]}"
+      fi
+    fi
   fi
 }
 
 mutator_mihomo_render_overlay() {
   local source_file="${1:?missing source file}"
   local rendered_file="${2:?missing rendered file}"
+  local host external_ok="1"
+  local -a working_link_dns=() default_nameservers=() proxy_ns=() merged_proxy_ns=() nm_hosts=()
 
   if [[ -f "${source_file}" ]]; then
     cp -f "${source_file}" "${rendered_file}"
@@ -411,6 +669,7 @@ EOF
   yaml_set_scalar "${rendered_file}" "tproxy-port" "${BOX_TPROXY_PORT}"
   yaml_set_scalar "${rendered_file}" "allow-lan" "true"
   yaml_set_scalar "${rendered_file}" "ipv6" "$(bool_literal "${BOX_IPV6_ENABLED}")"
+  yaml_set_scalar "${rendered_file}" "routing-mark" "${BOX_MIHOMO_ROUTING_MARK:-255}"
   yaml_set_scalar_if_missing "${rendered_file}" "external-controller" "\"127.0.0.1:9090\""
   yaml_set_scalar_if_missing "${rendered_file}" "external-ui" "\"./dashboard\""
   yaml_set_scalar_if_missing "${rendered_file}" "external-ui-url" "\"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\""
@@ -432,9 +691,47 @@ EOF
     yaml_set_section_scalar "${rendered_file}" "tun" "strict-route" "false"
   fi
 
-  if [[ "${BOX_DNS_COEXIST_MODE}" == "preserve_tailnet" && "${BOX_DNS_ENHANCED_MODE}" == "fake-ip" ]]; then
-    yaml_mihomo_ensure_dns_fake_ip_filter_item "${rendered_file}" "+.tailscale.com"
-    yaml_mihomo_ensure_dns_fake_ip_filter_item "${rendered_file}" "+.ts.net"
+  if [[ "${BOX_DNS_ENHANCED_MODE}" == "fake-ip" ]]; then
+    if [[ "${BOX_DNS_COEXIST_MODE}" == "preserve_tailnet" ]]; then
+      yaml_mihomo_ensure_dns_fake_ip_filter_item "${rendered_file}" "+.tailscale.com"
+      yaml_mihomo_ensure_dns_fake_ip_filter_item "${rendered_file}" "+.ts.net"
+    fi
+    if [[ "${BOX_SKIP_NM_FAKEIP_FILTER:-0}" != "1" ]]; then
+      mapfile -t nm_hosts < <(mihomo_nm_connectivity_hosts || true)
+      for host in "${nm_hosts[@]}"; do
+        [[ -n "${host}" ]] && yaml_mihomo_ensure_dns_fake_ip_filter_item "${rendered_file}" "${host}"
+      done
+    fi
+  fi
+
+  mapfile -t working_link_dns < <(box_working_link_dns_servers || true)
+  if ! box_external_dns_reachable; then
+    external_ok="0"
+  fi
+
+  if [[ "${#working_link_dns[@]}" -gt 0 ]]; then
+    if [[ "${external_ok}" == "0" ]]; then
+      default_nameservers=("${working_link_dns[@]}")
+      if grep -Eq '^  proxy-server-nameserver:[[:space:]]*$' "${rendered_file}"; then
+        yaml_mihomo_set_dns_server_list "${rendered_file}" "proxy-server-nameserver" "${working_link_dns[@]}"
+      fi
+      if grep -Eq '^  nameserver:[[:space:]]*$' "${rendered_file}"; then
+        yaml_mihomo_set_dns_server_list "${rendered_file}" "nameserver" "${working_link_dns[@]}"
+      fi
+      if grep -Eq '^    ["'\'']?rule-set:cn_domain["'\'']?:[[:space:]]*$' "${rendered_file}"; then
+        yaml_mihomo_set_dns_policy_servers "${rendered_file}" "rule-set:cn_domain" "" "${working_link_dns[@]}"
+      fi
+    else
+      mihomo_append_unique_items default_nameservers "${working_link_dns[@]}" 223.5.5.5 119.29.29.29 8.8.8.8 1.1.1.1
+      if grep -Eq '^  proxy-server-nameserver:[[:space:]]*$' "${rendered_file}"; then
+        mapfile -t proxy_ns < <(yaml_mihomo_get_dns_server_list "${rendered_file}" "proxy-server-nameserver" || true)
+        mihomo_append_unique_items merged_proxy_ns "${proxy_ns[@]}" "${working_link_dns[@]}"
+        if [[ "${#merged_proxy_ns[@]}" -gt 0 ]]; then
+          yaml_mihomo_set_dns_server_list "${rendered_file}" "proxy-server-nameserver" "${merged_proxy_ns[@]}"
+        fi
+      fi
+    fi
+    yaml_mihomo_set_dns_server_list "${rendered_file}" "default-nameserver" "${default_nameservers[@]}"
   fi
 
   mutator_mihomo_apply_campus_dns_policy "${rendered_file}"

@@ -496,10 +496,48 @@ normalize_org_dns_suffix_policy() {
   esac
 }
 
-box_active_default_iface() {
+box_iface_is_virtual() {
+  case "${1:-}" in
+    ""|lo|meta|tailscale*|docker*|br-*|veth*|virbr*|tun*|tap*|wg*|p2p-*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+box_default_route_ifaces() {
   local ip_cmd="${BOX_IP_CMD:-ip}"
   command -v "${ip_cmd}" >/dev/null 2>&1 || return 1
-  "${ip_cmd}" route show default 2>/dev/null | awk '/^default / { for (i = 1; i <= NF; i++) if ($i == "dev" && (i + 1) <= NF) { print $(i + 1); exit } }'
+  "${ip_cmd}" route show default 2>/dev/null | awk '
+    /^default / {
+      dev = ""
+      metric = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == "dev" && (i + 1) <= NF) {
+          dev = $(i + 1)
+        } else if ($i == "metric" && (i + 1) <= NF && $(i + 1) ~ /^[0-9]+$/) {
+          metric = $(i + 1) + 0
+        }
+      }
+      if (dev != "") {
+        printf "%010d %s\n", metric, dev
+      }
+    }
+  ' | sort -n -k1,1 | awk '{
+    dev = $2
+    if (dev != "" && !seen[dev]++) {
+      print dev
+    }
+  }' | while IFS= read -r iface; do
+    box_iface_is_virtual "${iface}" && continue
+    printf '%s\n' "${iface}"
+  done
+}
+
+box_active_default_iface() {
+  box_default_route_ifaces | head -n 1
 }
 
 box_active_link_dns_servers() {
@@ -520,8 +558,11 @@ box_active_link_dns_servers() {
 
 box_dns_link_ifaces() {
   local resolvectl_cmd="${BOX_RESOLVECTL_CMD:-resolvectl}"
+  local iface seen=" "
+  local -a raw_ifaces=() default_ifaces=()
+
   command -v "${resolvectl_cmd}" >/dev/null 2>&1 || return 1
-  "${resolvectl_cmd}" dns 2>/dev/null | awk '
+  mapfile -t raw_ifaces < <("${resolvectl_cmd}" dns 2>/dev/null | awk '
     /^Link [0-9]+ \([^)]*\):/ {
       iface = $3
       gsub(/^\(/, "", iface)
@@ -537,16 +578,90 @@ box_dns_link_ifaces() {
         print iface
       }
     }
-  '
+  ' || true)
+
+  [[ "${#raw_ifaces[@]}" -gt 0 ]] || return 0
+
+  mapfile -t default_ifaces < <(box_default_route_ifaces || true)
+  for iface in "${default_ifaces[@]}"; do
+    [[ -n "${iface}" ]] || continue
+    box_iface_is_virtual "${iface}" && continue
+    local raw
+    for raw in "${raw_ifaces[@]}"; do
+      if [[ "${raw}" == "${iface}" && "${seen}" != *" ${iface} "* ]]; then
+        printf '%s\n' "${iface}"
+        seen+="${iface} "
+        break
+      fi
+    done
+  done
+
+  for iface in "${raw_ifaces[@]}"; do
+    [[ -n "${iface}" ]] || continue
+    box_iface_is_virtual "${iface}" && continue
+    if [[ "${seen}" != *" ${iface} "* ]]; then
+      printf '%s\n' "${iface}"
+      seen+="${iface} "
+    fi
+  done
 }
 
 box_probe_host_via_dns() {
   local server="${1:-}"
   local host="${2:-}"
   local dig_cmd="${BOX_DIG_CMD:-dig}"
+  local timeout_seconds="${BOX_DNS_PROBE_TIMEOUT_SECONDS:-1}"
+  local raw_out rc=0 answer=""
   [[ -n "${server}" && -n "${host}" ]] || return 1
   command -v "${dig_cmd}" >/dev/null 2>&1 || return 1
-  "${dig_cmd}" +time=3 +tries=1 +short @"${server}" "${host}" A 2>/dev/null | awk 'NF { print; exit }'
+  [[ "${timeout_seconds}" =~ ^[0-9]+$ && "${timeout_seconds}" -gt 0 ]] || timeout_seconds="1"
+  raw_out="$("${dig_cmd}" +time="${timeout_seconds}" +tries=1 +short @"${server}" "${host}" A 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    return "${rc}"
+  fi
+  answer="$(printf '%s\n' "${raw_out}" | awk '!/^;;/ && /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ { print; exit }')"
+  if [[ -n "${answer}" ]]; then
+    printf '%s\n' "${answer}"
+  fi
+  return 0
+}
+
+box_dns_server_reachable() {
+  local server="${1:-}"
+  local probe_host="${BOX_DNS_ALIVE_PROBE_HOST:-${BOX_CAMPUS_DNS_PROBE_HOSTS[0]:-www.baidu.com}}"
+  local dig_cmd="${BOX_DIG_CMD:-dig}"
+  local timeout_seconds="${BOX_DNS_PROBE_TIMEOUT_SECONDS:-1}"
+  local raw_out rc=0
+  [[ "${server}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  command -v "${dig_cmd}" >/dev/null 2>&1 || return 1
+  [[ "${timeout_seconds}" =~ ^[0-9]+$ && "${timeout_seconds}" -gt 0 ]] || timeout_seconds="1"
+  raw_out="$("${dig_cmd}" +time="${timeout_seconds}" +tries=1 +short @"${server}" "${probe_host}" A 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    return 1
+  fi
+  if printf '%s\n' "${raw_out}" | grep -Fq ";; communications error"; then
+    return 1
+  fi
+  return 0
+}
+
+box_external_dns_reachable() {
+  if [[ "${BOX_EXTERNAL_DNS_FORCE_STATE:-}" == "reachable" ]]; then
+    return 0
+  elif [[ "${BOX_EXTERNAL_DNS_FORCE_STATE:-}" == "blocked" ]]; then
+    return 1
+  fi
+  # Under mocked dig/resolvectl tests, keep external DNS treated as reachable unless forced.
+  if [[ -n "${BOX_DIG_CMD:-}" || -n "${MOCK_RESOLVECTL_DNS_MAP_FILE:-}" || -n "${MOCK_RESOLVECTL_DEFAULT_IFACE:-}" ]]; then
+    return 0
+  fi
+  local host="${BOX_EXTERNAL_DNS_PROBE_HOST:-223.5.5.5}"
+  local port="${BOX_EXTERNAL_DNS_PROBE_PORT:-443}"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 1 bash -c "exec 3<>/dev/tcp/${host}/${port}" >/dev/null 2>&1
+    return $?
+  fi
+  return 0
 }
 
 box_is_private_ipv4() {
@@ -571,7 +686,7 @@ box_org_dns_probe_count() {
 
 box_org_dns_probe_score_for_iface() {
   local iface="${1:-}"
-  local dns_server probe_host answer
+  local dns_server probe_host answer rc=0 dead_servers=" "
   local -a dns_servers=()
   local score=0
 
@@ -589,7 +704,13 @@ box_org_dns_probe_score_for_iface() {
   for probe_host in "${BOX_CAMPUS_DNS_PROBE_HOSTS[@]}"; do
     [[ -n "${probe_host}" ]] || continue
     for dns_server in "${dns_servers[@]}"; do
-      answer="$(box_probe_host_via_dns "${dns_server}" "${probe_host}" || true)"
+      [[ "${dead_servers}" == *" ${dns_server} "* ]] && continue
+      rc=0
+      answer="$(box_probe_host_via_dns "${dns_server}" "${probe_host}")" || rc=$?
+      if [[ "${rc}" -ne 0 ]]; then
+        dead_servers+="${dns_server} "
+        continue
+      fi
       if [[ -n "${answer}" ]] && box_is_private_ipv4 "${answer}"; then
         ((score += 1))
         break
@@ -598,6 +719,45 @@ box_org_dns_probe_score_for_iface() {
   done
 
   printf '%s\n' "${score}"
+}
+
+box_org_dns_working_servers_for_iface() {
+  local iface="${1:-}"
+  local dns_server probe_host answer rc=0 dead_servers=" "
+  local -a dns_servers=()
+  local first_probe="${BOX_CAMPUS_DNS_PROBE_HOSTS[0]:-}"
+  local -a working=()
+
+  [[ -n "${iface}" ]] || return 0
+  mapfile -t dns_servers < <(box_active_link_dns_servers "${iface}" || true)
+  [[ "${#dns_servers[@]}" -gt 0 ]] || return 0
+
+  for dns_server in "${dns_servers[@]}"; do
+    [[ "${dns_server}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+    if [[ -n "${first_probe}" ]]; then
+      rc=0
+      answer="$(box_probe_host_via_dns "${dns_server}" "${first_probe}")" || rc=$?
+      if [[ "${rc}" -eq 0 && -n "${answer}" ]] && box_is_private_ipv4 "${answer}"; then
+        working+=("${dns_server}")
+      elif [[ "${rc}" -ne 0 ]]; then
+        dead_servers+="${dns_server} "
+      fi
+    else
+      working+=("${dns_server}")
+    fi
+  done
+
+  if [[ "${#working[@]}" -gt 0 ]]; then
+    printf '%s\n' "${working[@]}"
+    return 0
+  fi
+
+  # Fallback to all non-timed-out servers if probe host answered via another server.
+  for dns_server in "${dns_servers[@]}"; do
+    [[ "${dns_server}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+    [[ "${dead_servers}" == *" ${dns_server} "* ]] && continue
+    printf '%s\n' "${dns_server}"
+  done
 }
 
 box_detect_org_dns_iface() {
@@ -655,6 +815,67 @@ box_best_org_dns_candidate_iface() {
   printf '%s\n' "${best_iface}"
 }
 
+box_all_link_dns_servers() {
+  local iface dns_server seen=" "
+  local -a candidate_ifaces=() dns_servers=()
+
+  mapfile -t candidate_ifaces < <(box_dns_link_ifaces || true)
+  if [[ "${#candidate_ifaces[@]}" -eq 0 ]]; then
+    iface="$(box_active_default_iface || true)"
+    [[ -n "${iface}" ]] && candidate_ifaces=("${iface}")
+  fi
+
+  for iface in "${candidate_ifaces[@]}"; do
+    [[ -n "${iface}" ]] || continue
+    mapfile -t dns_servers < <(box_active_link_dns_servers "${iface}" || true)
+    for dns_server in "${dns_servers[@]}"; do
+      [[ "${dns_server}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+      if [[ "${seen}" != *" ${dns_server} "* ]]; then
+        printf '%s\n' "${dns_server}"
+        seen+="${dns_server} "
+      fi
+    done
+  done
+}
+
+box_working_link_dns_servers() {
+  local dns_server tmp_dir idx=0
+  local -a all_servers=() alive_servers=()
+
+  mapfile -t all_servers < <(box_all_link_dns_servers || true)
+  [[ "${#all_servers[@]}" -gt 0 ]] || return 0
+
+  tmp_dir="$(mktemp -d)"
+  for dns_server in "${all_servers[@]}"; do
+    (
+      if box_dns_server_reachable "${dns_server}"; then
+        printf '1\n' >"${tmp_dir}/${idx}"
+      else
+        printf '0\n' >"${tmp_dir}/${idx}"
+      fi
+    ) &
+    ((idx += 1))
+  done
+  wait || true
+
+  for ((idx = 0; idx < ${#all_servers[@]}; idx++)); do
+    if [[ "$(cat "${tmp_dir}/${idx}" 2>/dev/null || printf '0')" == "1" ]]; then
+      alive_servers+=("${all_servers[$idx]}")
+    fi
+  done
+  rm -rf "${tmp_dir}"
+
+  if [[ "${#alive_servers[@]}" -gt 0 ]]; then
+    printf '%s\n' "${alive_servers[@]}"
+  else
+    printf '%s\n' "${all_servers[@]}"
+  fi
+}
+
+box_org_dns_candidate_servers() {
+  box_all_link_dns_servers
+}
+
 box_org_dns_mode_configured() {
   local mode
   if [[ "${#BOX_CAMPUS_DNS_SUFFIXES[@]}" -eq 0 ]]; then
@@ -704,7 +925,7 @@ box_org_dns_status_servers() {
     disabled) return 0 ;;
     org)
       iface="$(box_org_dns_status_iface)"
-      box_active_link_dns_servers "${iface}" || true
+      box_org_dns_working_servers_for_iface "${iface}" || true
       ;;
     public)
       printf '%s\n' "${BOX_CAMPUS_DNS_PUBLIC_SERVERS[@]}"

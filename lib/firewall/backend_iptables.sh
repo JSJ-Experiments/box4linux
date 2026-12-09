@@ -282,10 +282,15 @@ backend_iptables_cleanup() {
 }
 
 backend_iptables_apply_anti_loop() {
+  local mihomo_mark="${BOX_MIHOMO_ROUTING_MARK:-255}"
   backend_iptables_add_rule_checked mangle "${BOX_CHAIN_MANGLE}" -i lo -j RETURN
   backend_iptables_add_rule_checked mangle "${BOX_CHAIN_MANGLE}" -d 127.0.0.0/8 -j RETURN
   backend_iptables_add_rule_checked nat "${BOX_CHAIN_NAT}" -i lo -j RETURN
   backend_iptables_add_rule_checked nat "${BOX_CHAIN_NAT}" -d 127.0.0.0/8 -j RETURN
+  if [[ -n "${mihomo_mark}" ]]; then
+    backend_iptables_add_rule_checked mangle "${BOX_CHAIN_MANGLE}" -m mark --mark "${mihomo_mark}" -j RETURN
+    backend_iptables_add_rule_checked nat "${BOX_CHAIN_NAT}" -m mark --mark "${mihomo_mark}" -j RETURN
+  fi
 }
 
 backend_iptables_apply_cidr_bypass_list() {
@@ -340,8 +345,13 @@ backend_iptables_apply_tailscale_bypass() {
 }
 
 backend_iptables_apply_org_dns_bypass() {
-  local dns_server
+  local dns_server mihomo_mark="${BOX_MIHOMO_ROUTING_MARK:-255}"
   local -a dns_servers=()
+
+  if [[ -n "${mihomo_mark}" ]]; then
+    backend_iptables_add_rule_checked mangle "${BOX_CHAIN_DNS_MANGLE}" -m mark --mark "${mihomo_mark}" -j RETURN
+    backend_iptables_add_rule_checked nat "${BOX_CHAIN_DNS_NAT}" -m mark --mark "${mihomo_mark}" -j RETURN
+  fi
 
   mapfile -t dns_servers < <(firewall_org_dns_bypass_servers || true)
   [[ "${#dns_servers[@]}" -gt 0 ]] || return 0
@@ -353,6 +363,22 @@ backend_iptables_apply_org_dns_bypass() {
     backend_iptables_add_rule_checked nat "${BOX_CHAIN_DNS_NAT}" -d "${dns_server}" -p udp --dport 53 -j RETURN
     backend_iptables_add_rule_checked nat "${BOX_CHAIN_DNS_NAT}" -d "${dns_server}" -p tcp --dport 53 -j RETURN
   done
+}
+
+backend_iptables_refresh_dns_bypass() {
+  backend_iptables_init || return 1
+  iptables_cmd_exec mangle -F "${BOX_CHAIN_DNS_MANGLE}" || return 1
+  iptables_cmd_exec nat -F "${BOX_CHAIN_DNS_NAT}" || return 1
+
+  if [[ "${BOX_DNS_COEXIST_MODE}" == "preserve_tailnet" ]]; then
+    backend_iptables_add_rule_checked mangle "${BOX_CHAIN_DNS_MANGLE}" -d "${BOX_TAILSCALE_DNS_RESOLVER}" -p udp --dport 53 -j RETURN
+    backend_iptables_add_rule_checked mangle "${BOX_CHAIN_DNS_MANGLE}" -d "${BOX_TAILSCALE_DNS_RESOLVER}" -p tcp --dport 53 -j RETURN
+    backend_iptables_add_rule_checked nat "${BOX_CHAIN_DNS_NAT}" -d "${BOX_TAILSCALE_DNS_RESOLVER}" -p udp --dport 53 -j RETURN
+    backend_iptables_add_rule_checked nat "${BOX_CHAIN_DNS_NAT}" -d "${BOX_TAILSCALE_DNS_RESOLVER}" -p tcp --dport 53 -j RETURN
+  fi
+  backend_iptables_apply_org_dns_bypass || return 1
+  backend_iptables_apply_dns_strategy "${BOX_DNS_HIJACK_MODE}" || return 1
+  return 0
 }
 
 backend_iptables_apply_kernel_bypass() {

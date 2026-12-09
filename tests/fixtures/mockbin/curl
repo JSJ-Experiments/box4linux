@@ -26,6 +26,9 @@ while (($# > 0)); do
       data="${2:?missing curl data}"
       shift 2
       ;;
+    --connect-timeout|--max-time)
+      shift 2
+      ;;
     -f|-s|-S|-L|-fsSL)
       shift
       ;;
@@ -84,6 +87,13 @@ if [[ -n "${MOCK_CURL_RESPONSE_FILE:-}" && -n "${output}" ]]; then
   cp -f "${MOCK_CURL_RESPONSE_FILE}" "${output}"
   exit 0
 fi
+
+case "${url}" in
+  http://127.0.0.1:9090/version)
+    printf '{"version":"test"}\n'
+    exit 0
+    ;;
+esac
 
 printf 'mock curl has no response configured for %s\n' "${url}" >&2
 exit 22

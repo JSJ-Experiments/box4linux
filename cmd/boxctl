@@ -68,16 +68,16 @@ main() {
 
   case "${component}" in
     service)
-      supervisor_cmd "${action}"
+      supervisor_cmd "${action}" "$@"
       ;;
     firewall)
-      firewall_cmd "${action}"
+      firewall_cmd "${action}" "$@"
       ;;
     update)
-      updater_cmd "${action}"
+      updater_cmd "${action}" "$@"
       ;;
     policy)
-      policy_cmd "${action}"
+      policy_cmd "${action}" "$@"
       ;;
     -h|--help|help|"")
       usage

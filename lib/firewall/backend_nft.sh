@@ -291,12 +291,59 @@ EOF
   done
 }
 
+backend_nft_build_box_dns_rules() {
+  local mark_value="${1:-}"
+  local mihomo_mark="${BOX_MIHOMO_ROUTING_MARK:-255}"
+
+  if [[ -n "${mihomo_mark}" ]]; then
+    cat <<EOF
+add rule inet ${BOX_NFT_TABLE_INET} box_dns meta mark ${mihomo_mark} return
+add rule ip ${BOX_NFT_TABLE_IP} box_dns meta mark ${mihomo_mark} return
+EOF
+  fi
+
+  backend_nft_build_org_dns_bypass_rules || return "${E_FIREWALL_APPLY}"
+
+  if [[ "${BOX_DNS_COEXIST_MODE}" == "preserve_tailnet" ]]; then
+    cat <<EOF
+add rule inet ${BOX_NFT_TABLE_INET} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} udp dport 53 return
+add rule inet ${BOX_NFT_TABLE_INET} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} tcp dport 53 return
+add rule ip ${BOX_NFT_TABLE_IP} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} udp dport 53 return
+add rule ip ${BOX_NFT_TABLE_IP} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} tcp dport 53 return
+EOF
+  fi
+
+  case "${BOX_DNS_HIJACK_MODE}" in
+    disable)
+      printf 'add rule inet %s box_dns return\n' "${BOX_NFT_TABLE_INET}"
+      printf 'add rule ip %s box_dns return\n' "${BOX_NFT_TABLE_IP}"
+      ;;
+    redirect)
+      printf 'add rule ip %s box_dns udp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
+      printf 'add rule ip %s box_dns tcp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
+      ;;
+    tproxy)
+      if backend_nft_probe_tproxy; then
+        printf 'add rule inet %s box_dns udp dport 53 tproxy to :%s meta mark set %s\n' "${BOX_NFT_TABLE_INET}" "${BOX_DNS_PORT}" "${mark_value}"
+        printf 'add rule inet %s box_dns tcp dport 53 tproxy to :%s meta mark set %s\n' "${BOX_NFT_TABLE_INET}" "${BOX_DNS_PORT}" "${mark_value}"
+      else
+        printf 'add rule ip %s box_dns udp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
+        printf 'add rule ip %s box_dns tcp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
+      fi
+      ;;
+    *)
+      return "${E_FIREWALL_APPLY}"
+      ;;
+  esac
+}
+
 backend_nft_build_ruleset() {
   local mode="${1:?missing mode}"
-  local mark_value tailscale_mark tailscale_mask
+  local mark_value tailscale_mark tailscale_mask mihomo_mark
   mark_value="$(nft_mark_value "${BOX_FWMARK}")"
   tailscale_mark="$(nft_mark_value "${BOX_TAILSCALE_FWMARK}")"
   tailscale_mask="$(nft_mark_mask "${BOX_TAILSCALE_FWMARK}")"
+  mihomo_mark="${BOX_MIHOMO_ROUTING_MARK:-255}"
 
   cat <<EOF
 add table inet ${BOX_NFT_TABLE_INET}
@@ -327,9 +374,15 @@ add rule ip ${BOX_NFT_TABLE_IP} box_main iifname "lo" return
 add rule ip ${BOX_NFT_TABLE_IP} box_main ip daddr 127.0.0.0/8 return
 EOF
 
+  if [[ -n "${mihomo_mark}" ]]; then
+    cat <<EOF
+add rule inet ${BOX_NFT_TABLE_INET} box_main meta mark ${mihomo_mark} return
+add rule ip ${BOX_NFT_TABLE_IP} box_main meta mark ${mihomo_mark} return
+EOF
+  fi
+
   backend_nft_build_bypass_sets || return "${E_FIREWALL_APPLY}"
   backend_nft_build_bypass_rules || return "${E_FIREWALL_APPLY}"
-  backend_nft_build_org_dns_bypass_rules || return "${E_FIREWALL_APPLY}"
 
   if [[ "${BOX_DNS_COEXIST_MODE}" == "preserve_tailnet" ]]; then
     cat <<EOF
@@ -340,10 +393,6 @@ add rule ip ${BOX_NFT_TABLE_IP} box_main oifname "${BOX_TAILSCALE_IFACE}" return
 add rule inet ${BOX_NFT_TABLE_INET} box_main ip daddr ${BOX_TAILNET_IPV4_CIDR} return
 add rule ip ${BOX_NFT_TABLE_IP} box_main ip daddr ${BOX_TAILNET_IPV4_CIDR} return
 add rule inet ${BOX_NFT_TABLE_INET} box_main meta mark & ${tailscale_mask} == ${tailscale_mark} return
-add rule inet ${BOX_NFT_TABLE_INET} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} udp dport 53 return
-add rule inet ${BOX_NFT_TABLE_INET} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} tcp dport 53 return
-add rule ip ${BOX_NFT_TABLE_IP} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} udp dport 53 return
-add rule ip ${BOX_NFT_TABLE_IP} box_dns ip daddr ${BOX_TAILSCALE_DNS_RESOLVER} tcp dport 53 return
 EOF
   fi
 
@@ -378,28 +427,33 @@ EOF
 
   printf 'add rule inet %s box_main return comment "BOX_POLICY_PLACEHOLDER"\n' "${BOX_NFT_TABLE_INET}"
 
-  case "${BOX_DNS_HIJACK_MODE}" in
-    disable)
-      printf 'add rule inet %s box_dns return\n' "${BOX_NFT_TABLE_INET}"
-      printf 'add rule ip %s box_dns return\n' "${BOX_NFT_TABLE_IP}"
-      ;;
-    redirect)
-      printf 'add rule ip %s box_dns udp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
-      printf 'add rule ip %s box_dns tcp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
-      ;;
-    tproxy)
-      if backend_nft_probe_tproxy; then
-        printf 'add rule inet %s box_dns udp dport 53 tproxy to :%s meta mark set %s\n' "${BOX_NFT_TABLE_INET}" "${BOX_DNS_PORT}" "${mark_value}"
-        printf 'add rule inet %s box_dns tcp dport 53 tproxy to :%s meta mark set %s\n' "${BOX_NFT_TABLE_INET}" "${BOX_DNS_PORT}" "${mark_value}"
-      else
-        printf 'add rule ip %s box_dns udp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
-        printf 'add rule ip %s box_dns tcp dport 53 redirect to :%s\n' "${BOX_NFT_TABLE_IP}" "${BOX_DNS_PORT}"
-      fi
-      ;;
-    *)
-      return "${E_FIREWALL_APPLY}"
-      ;;
-  esac
+  backend_nft_build_box_dns_rules "${mark_value}" || return "${E_FIREWALL_APPLY}"
+}
+
+backend_nft_refresh_dns_bypass() {
+  local nft mark_value dns_rules stderr_file
+  backend_nft_init
+  nft="$(nft_cmd || true)"
+  [[ -n "${nft}" ]] || return 1
+
+  "${nft}" list chain inet "${BOX_NFT_TABLE_INET}" box_dns >/dev/null 2>&1 || return 1
+  "${nft}" list chain ip "${BOX_NFT_TABLE_IP}" box_dns >/dev/null 2>&1 || return 1
+
+  mark_value="$(nft_mark_value "${BOX_FWMARK}")"
+  dns_rules="$(backend_nft_build_box_dns_rules "${mark_value}")" || return 1
+
+  stderr_file="$(mktemp)"
+  if ! {
+    printf 'flush chain inet %s box_dns\n' "${BOX_NFT_TABLE_INET}"
+    printf 'flush chain ip %s box_dns\n' "${BOX_NFT_TABLE_IP}"
+    printf '%s\n' "${dns_rules}"
+  } | "${nft}" -f - >/dev/null 2>"${stderr_file}"; then
+    log "WARN" "firewall" "FW_NFT_DNS_REFRESH_FAILED" "atomic box_dns refresh failed: $(cat "${stderr_file}" 2>/dev/null || true)"
+    rm -f "${stderr_file}"
+    return 1
+  fi
+  rm -f "${stderr_file}"
+  return 0
 }
 
 backend_nft_dry_run() {

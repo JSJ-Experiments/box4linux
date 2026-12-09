@@ -20,10 +20,18 @@ firewall_org_dns_iface() {
 }
 
 firewall_org_dns_bypass_servers() {
-  local active_mode
-  active_mode="$(firewall_org_dns_mode_active)"
-  [[ "${active_mode}" == "org" ]] || return 0
-  box_org_dns_status_servers || true
+  local configured_mode
+  configured_mode="$(firewall_org_dns_mode_configured)"
+  case "${configured_mode}" in
+    auto|public)
+      # Always bypass active uplink DHCP DNS servers so mihomo and probes never
+      # self-loop to :1053 after DNS hijack is installed on any SSID/interface.
+      box_all_link_dns_servers || true
+      ;;
+    org)
+      box_org_dns_status_servers || true
+      ;;
+  esac
 }
 
 firewall_bool_enabled() {
@@ -177,6 +185,31 @@ firewall_renew_locked() {
   require_root || return 1
   firewall_disable_locked
   firewall_enable_locked
+}
+
+firewall_refresh_dns_bypass_locked() {
+  require_root || return 1
+  load_config
+
+  if [[ "${BOX_FIREWALL_BACKEND}" == "nftables" ]]; then
+    if backend_nft_refresh_dns_bypass; then
+      log "INFO" "firewall" "FW_DNS_REFRESHED" \
+        "firewall dns bypass refreshed backend=nftables dns=${BOX_DNS_HIJACK_MODE}"
+      return 0
+    fi
+  elif [[ "${BOX_FIREWALL_BACKEND}" == "iptables" ]]; then
+    if backend_iptables_refresh_dns_bypass; then
+      log "INFO" "firewall" "FW_DNS_REFRESHED" \
+        "firewall dns bypass refreshed backend=iptables dns=${BOX_DNS_HIJACK_MODE}"
+      return 0
+    fi
+  fi
+
+  firewall_renew_locked
+}
+
+firewall_refresh_dns_bypass() {
+  with_lock "firewall" 30 firewall_refresh_dns_bypass_locked
 }
 
 firewall_renew() {
@@ -359,10 +392,11 @@ firewall_cmd() {
     enable) firewall_enable ;;
     disable) firewall_disable ;;
     renew) firewall_renew ;;
+    refresh-dns) firewall_refresh_dns_bypass ;;
     dry-run) firewall_dry_run ;;
     status) firewall_status ;;
     *)
-      printf 'usage: boxctl firewall <enable|disable|renew|status|dry-run> [--json]\n' >&2
+      printf 'usage: boxctl firewall <enable|disable|renew|refresh-dns|status|dry-run> [--json]\n' >&2
       return 2
       ;;
   esac

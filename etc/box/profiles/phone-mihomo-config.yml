@@ -3,12 +3,12 @@ pr: &pr
 
 p: &p
   type: http
-  interval: 86400
+  interval: 7200
   health-check:
     enable: true
     url: https://cp.cloudflare.com
     interval: 3000
-    timeout: 1000
+    timeout: 5000
     tolerance: 100
 
 proxy-anchor:
@@ -111,6 +111,11 @@ dns:
     - "+.edu.cn"
     - "+.bit.edu.cn"
     - "rule-set:Fake-IP-Filter"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - 8.8.8.8
+    - 1.1.1.1
   proxy-server-nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -123,9 +128,8 @@ dns:
       - dhcp://system
       - system
     "rule-set:cn_domain":
-      - https://dns.alidns.com/dns-query
-      - https://doh.pub/dns-query
-      - tls://8.8.4.4
+      - dhcp://system
+      - system
     "rule-set:private_domain":
       - system
     "rule-set:awavenue":
